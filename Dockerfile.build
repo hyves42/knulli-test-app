@@ -1,0 +1,32 @@
+# Build environment for cross-compiling the app with the Knulli SDKs.
+# Based on the toolchain Dockerfile (ubuntu:24.04 => glibc 2.39, which the
+# SDK's host-side gcc needs), reduced to what is needed to build Rust code.
+FROM ubuntu:24.04
+ARG DEBIAN_FRONTEND=noninteractive
+
+# SDK host tools may be 32-bit capable and need these (same as toolchain image)
+RUN dpkg --add-architecture i386 && \
+	apt-get update && \
+	apt-get install -y -o APT::Immediate-Configure=0 \
+		libc6:i386 \
+		libstdc++6:i386 \
+		build-essential \
+		pkg-config \
+		cmake \
+		git \
+		curl \
+		ca-certificates \
+		file \
+	&& apt-get clean \
+	&& rm -rf /var/lib/apt/lists/*
+
+# Rust toolchain, installed system-wide so any uid can use it
+ENV RUSTUP_HOME=/opt/rustup
+ENV CARGO_HOME=/opt/cargo
+ENV PATH=/opt/cargo/bin:$PATH
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+		--default-toolchain stable --target aarch64-unknown-linux-gnu && \
+	chmod -R a+rX /opt/rustup /opt/cargo
+
+WORKDIR /work
+CMD ["/bin/bash"]
