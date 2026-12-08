@@ -82,18 +82,18 @@ ARM_TOOLCHAIN=/opt/knulli-toolchain/a133 ./build-arm-docker.sh
 
 Options:
 
-| Option | Effect |
-|--------|--------|
-| `--clean` | Remove `target/<sdk-name>` before building |
+| Option     | Effect |
+|------------|--------|
+| `--clean`  | Remove `target/<sdk-name>` before building |
 | other args | Passed through to `cargo build` (e.g. `--verbose`) |
 
 Environment variables:
 
-| Variable | Effect |
-|----------|--------|
-| `ARM_TOOLCHAIN` | Path to the SDK (required) |
+| Variable           | Effect |
+|--------------------|--------|
+| `ARM_TOOLCHAIN`    | Path to the SDK (required) |
 | `ARM_CROSS_PREFIX` | Compiler prefix (default `aarch64-buildroot-linux-gnu`) |
-| `DOCKER` | Container engine, e.g. `DOCKER=podman` (default `docker`) |
+| `DOCKER`           | Container engine, e.g. `DOCKER=podman` (default `docker`) |
 
 Examples:
 
@@ -114,7 +114,18 @@ Or
 ADB_SERIAL=<serial> ./push-adb.sh
 ```
 
+Adb push on lunux requires an a udev rule for the device. In `/etc/udev/rules.d/51-knulli.rules` :
+```
+#TrimUI brick
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d6b", MODE="0666", GROUP="plugdev"
+```
+
+
 ## Notes
 
 - `sdl2` is pinned to 0.37 with the `use-pkgconfig` feature: 0.39 requires
   SDL >= 2.28 and fails to link with the version available on Knulli.
+
+## Troubleshooting adb push
+
+
