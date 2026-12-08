@@ -120,6 +120,20 @@ Adb push on lunux requires an a udev rule for the device. In `/etc/udev/rules.d/
 SUBSYSTEM=="usb", ATTR{idVendor}=="1d6b", MODE="0666", GROUP="plugdev"
 ```
 
+### Run unit tests on the device
+
+`test-arm.sh` cross-compiles the unit tests, pushes them to the device and runs them via adb in one step:
+
+```
+ARM_TOOLCHAIN=/opt/knulli-toolchain/a133 ./test-arm.sh            # builds in target/a133/...
+ARM_TOOLCHAIN=/opt/knulli-toolchain/a133 ./test-arm.sh other-sdk  # builds in target/other-sdk/...
+ADB_SERIAL=<serial> ARM_TOOLCHAIN=/opt/knulli-toolchain/a133 ./test-arm.sh
+```
+
+It builds with `cargo build --tests` (release), then pushes the newest `knulli_test_app-<hash>` test binary from
+`target/<sdk-name>/aarch64-unknown-linux-gnu/release/build/knulli-test-app/` to
+`/userdata/roms/ports/test-app/` and runs it there. The script exits with the test binary's exit code
+(0 = all tests passed).
 
 ## Notes
 
