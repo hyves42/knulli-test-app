@@ -31,6 +31,11 @@ enum MidiEvent {
         value: u16,
         when: Instant,
     },
+    Cc {
+        number: u8,
+        value: u8,
+        when: Instant,
+    },
 }
 
 impl MidiEvent {
@@ -38,7 +43,8 @@ impl MidiEvent {
         match self {
             MidiEvent::Note { when, .. }
             | MidiEvent::Program { when, .. }
-            | MidiEvent::Bend { when, .. } => *when,
+            | MidiEvent::Bend { when, .. }
+            | MidiEvent::Cc { when, .. } => *when,
         }
     }
 }
@@ -164,7 +170,7 @@ impl Drop for AudioBridge {
     }
 }
 
-// Append engine output (pre-clamp) as interleaved f32.
+// Append the final engine output (post soft-clip) as interleaved f32.
 fn record_into(rec: &mut Option<Recorder>, buf: &mut Vec<u8>, samples: &[f32]) {
     if rec.is_none() {
         return;
@@ -242,6 +248,20 @@ impl AudioBridge {
             }
             MidiEvent::Program { program, .. } => self.engine.set_waveform(program.into()),
             MidiEvent::Bend { value, .. } => self.engine.set_bend(value, f),
+            MidiEvent::Cc { number, value, .. } => self.apply_cc(number, value),
+        }
+    }
+
+    /// Map an ADSR control change (CC 100-103) to the engine. Times scale
+    /// 0..127 -> 0..2 s; sustain scales 0..127 -> 0..1.
+    fn apply_cc(&mut self, number: u8, value: u8) {
+        let v = value as f32 / 127.0;
+        match number {
+            100 => self.engine.set_attack(v * 2.0),
+            101 => self.engine.set_decay(v * 2.0),
+            102 => self.engine.set_sustain(v),
+            103 => self.engine.set_release(v * 2.0),
+            _ => {}
         }
     }
 
@@ -457,17 +477,17 @@ fn init_midi(queue: Arc<Mutex<VecDeque<MidiEvent>>>) -> Option<Vec<midir::MidiIn
                         let when = calib.to_instant(ts, Instant::now());
                         match &message {
                             MidiMessage::NoteOn { key, vel } => {
-                                let (key, _vel) = (u8::from(*key), u8::from(*vel));
+                                let (key, vel) = (u8::from(*key), u8::from(*vel));
                                 q.lock().unwrap().push_back(MidiEvent::Note {
-                                    key,
-                                    vel: 100,
+                                    key:50+key,
+                                    vel,
                                     on: true,
                                     when,
                                 });
                             }
                             MidiMessage::NoteOff { key, .. } => {
                                 q.lock().unwrap().push_back(MidiEvent::Note {
-                                    key: u8::from(*key),
+                                    key: 50+u8::from(*key),
                                     vel: 0,
                                     on: false,
                                     when,
@@ -482,6 +502,16 @@ fn init_midi(queue: Arc<Mutex<VecDeque<MidiEvent>>>) -> Option<Vec<midir::MidiIn
                             MidiMessage::PitchBend { bend } => {
                                 q.lock().unwrap().push_back(MidiEvent::Bend {
                                     value: u16::from(bend.0),
+                                    when,
+                                });
+                            }
+                            MidiMessage::Controller {
+                                controller,
+                                value,
+                            } => {
+                                q.lock().unwrap().push_back(MidiEvent::Cc {
+                                    number: u8::from(*controller),
+                                    value: u8::from(*value),
                                     when,
                                 });
                             }

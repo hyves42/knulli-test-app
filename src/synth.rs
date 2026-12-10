@@ -34,10 +34,25 @@ pub const MAX_VOICES: usize = 16;
 /// Phase-array capacity per voice; covers MIDI note 0 at 44.1 kHz.
 const MAX_HARMONICS: usize = 3072;
 
-const ADSR_A: f32 = 0.01;
-const ADSR_D: f32 = 0.1;
-const ADSR_S: f32 = 0.8;
-const ADSR_R: f32 = 0.2;
+/// Default ADSR (used as the starting values; tweakable at runtime via MIDI CC).
+const ADSR_A: f32 = 0.2;
+const ADSR_D: f32 = 1.0;
+const ADSR_S: f32 = 0.85;
+const ADSR_R: f32 = 1.4;
+/// Floor for attack/decay/release: keeps the envelope's divisions away from
+/// zero (a 0-time stage would divide by zero) and gives a click-free "instant".
+const MIN_ADSR_TIME: f32 = 1e-4;
+
+/// Output soft-clipper knee (linear below this, smooth approach to ±1 above).
+/// Set above the single-note sustain peaks (sine/triangle 0.8, square ~0.94)
+/// so a lone note stays linear; only 2+ note sums and attack peaks engage it.
+const SOFT_CLIP_KNEE: f32 = 0.95;
+
+/// Default output trim: -3 dB below the 0 dBFS rail (linear 10^-0.15), so the
+/// synth's level sits off the rail by default, leaving headroom in the master
+/// chain. Applied to the final samples after the soft-clipper so the whole
+/// level — including peaks — drops uniformly by that amount.
+const OUTPUT_GAIN: f32 = 0.7079458;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Waveform {
@@ -137,29 +152,79 @@ impl HannLut {
     }
 }
 
-/// ADSR envelope level. `t_on`: seconds since note-on; `t_rel`: seconds since
-/// note-off (None while held). Returns 0.0 once the release stage completes.
-fn adsr_env(t_on: f32, t_rel: Option<f32>) -> f32 {
-    if t_on < 0.0 {
-        return 0.0;
-    }
-    let env = if t_on < ADSR_A {
-        t_on / ADSR_A
-    } else if t_on < ADSR_A + ADSR_D {
-        1.0 - (1.0 - ADSR_S) * (t_on - ADSR_A) / ADSR_D
-    } else {
-        ADSR_S
-    };
-    match t_rel {
-        Some(t) if t >= 0.0 => {
-            if t >= ADSR_R {
-                0.0
-            } else {
-                env * (1.0 - t / ADSR_R)
-            }
+/// ADSR parameters: attack/decay/release in seconds, sustain a level 0..=1.
+/// Held as mutable engine state so it can be tweaked at runtime (e.g. via MIDI
+/// CC); read live, so changing a value affects notes already sounding.
+#[derive(Clone, Copy)]
+struct Adsr {
+    attack: f32,
+    decay: f32,
+    sustain: f32,
+    release: f32,
+}
+
+impl Default for Adsr {
+    fn default() -> Self {
+        Self {
+            attack: ADSR_A,
+            decay: ADSR_D,
+            sustain: ADSR_S,
+            release: ADSR_R,
         }
-        _ => env,
     }
+}
+
+impl Adsr {
+    /// Envelope level. `t_on`: seconds since note-on; `t_rel`: seconds since
+    /// note-off (None while held). Returns 0.0 once the release stage
+    /// completes.
+    fn level(&self, t_on: f32, t_rel: Option<f32>) -> f32 {
+        if t_on < 0.0 {
+            return 0.0;
+        }
+        let a = self.attack;
+        let d = self.decay;
+        let s = self.sustain;
+        let r = self.release;
+        let env = if t_on < a {
+            t_on / a
+        } else if t_on < a + d {
+            1.0 - (1.0 - s) * (t_on - a) / d
+        } else {
+            s
+        };
+        match t_rel {
+            Some(t) if t >= 0.0 => {
+                if t >= r {
+                    0.0
+                } else {
+                    env * (1.0 - t / r)
+                }
+            }
+            _ => env,
+        }
+    }
+}
+
+/// Output soft-clipper: linear below `SOFT_CLIP_KNEE`, then a smooth,
+/// C1-continuous bend that asymptotes to ±1 without ever hard-clipping.
+/// Odd (DC-preserving) and strictly increasing. Written branchless (per-sample
+/// elementwise ops only) so the audio-rate loop auto-vectorizes — e.g. to a
+/// NEON `f32x4` loop on AArch64 — instead of taking a data-dependent branch.
+fn soft_clip(x: f32) -> f32 {
+    const K: f32 = SOFT_CLIP_KNEE;
+    // With t = max(0, a-K), the bend K + (1-K)u/(1+u) (u=(a-K)/(1-K))
+    // simplifies to K + (1-K)t/(a + 1 - 2K); slope at the knee is 1, and for
+    // a < K we have t = 0 so min(y, a) selects `a` — the exact identity.
+    const C: f32 = 1.0 - 2.0 * K;
+    const TINY: f32 = 1e-30; // keeps the denominator away from a = 2K-1
+    // Largest f32 strictly below 1.0: the bend's asymptote (1.0) is not
+    // representable "just under" in f32, so cap it for huge inputs.
+    const LIMIT: f32 = f32::from_bits(0x3F7FFFFF);
+    let a = x.abs();
+    let t = (a - K).max(0.0);
+    let y = K + t * (1.0 - K) / (a + C).max(TINY);
+    y.min(a).min(LIMIT).copysign(x)
 }
 
 struct Voice {
@@ -225,6 +290,7 @@ pub struct SynthEngine {
     voices: Vec<Voice>,
     waveform: Waveform,
     bend: Bend,
+    adsr: Adsr,
 }
 
 impl SynthEngine {
@@ -243,6 +309,7 @@ impl SynthEngine {
             voices: Vec::new(),
             waveform: Waveform::Square,
             bend: Bend::default(),
+            adsr: Adsr::default(),
         }
     }
 
@@ -287,6 +354,26 @@ impl SynthEngine {
         self.bend.set(semis, at_sample);
     }
 
+    /// Set the attack time (seconds); floored at `MIN_ADSR_TIME`.
+    pub fn set_attack(&mut self, secs: f32) {
+        self.adsr.attack = secs.max(MIN_ADSR_TIME);
+    }
+
+    /// Set the decay time (seconds); floored at `MIN_ADSR_TIME`.
+    pub fn set_decay(&mut self, secs: f32) {
+        self.adsr.decay = secs.max(MIN_ADSR_TIME);
+    }
+
+    /// Set the sustain level (0..=1).
+    pub fn set_sustain(&mut self, level: f32) {
+        self.adsr.sustain = level.clamp(0.0, 1.0);
+    }
+
+    /// Set the release time (seconds); floored at `MIN_ADSR_TIME`.
+    pub fn set_release(&mut self, secs: f32) {
+        self.adsr.release = secs.max(MIN_ADSR_TIME);
+    }
+
     /// Absolute sample position of the earliest not-yet-consumed output sample.
     #[allow(dead_code)]
     pub fn position(&self) -> u64 {
@@ -311,7 +398,7 @@ impl SynthEngine {
         }
         self.r_abs += needed;
         for s in out.iter_mut() {
-            *s = s.clamp(-1.0, 1.0);
+            *s = soft_clip(*s) * OUTPUT_GAIN;
         }
     }
 
@@ -349,7 +436,7 @@ impl SynthEngine {
             let t_on = (center as i64 - v.start_sample as i64) as f32 / self.fs;
             let t_rel =
                 v.release_sample.map(|r| (center as i64 - r as i64) as f32 / self.fs);
-            let env = adsr_env(t_on, t_rel);
+            let env = self.adsr.level(t_on, t_rel);
             if env <= 1e-6 {
                 continue;
             }
@@ -418,7 +505,7 @@ impl SynthEngine {
         self.bend.commit(center);
 
         // Retire fully released voices.
-        let r_samples = (ADSR_R * self.fs).ceil() as u64;
+        let r_samples = (self.adsr.release * self.fs).ceil() as u64;
         self.voices.retain(|v| match v.release_sample {
             None => true,
             Some(rel) => center.saturating_sub(rel) < r_samples,
@@ -852,15 +939,55 @@ mod tests {
 
     #[test]
     fn adsr_shape() {
-        assert_eq!(adsr_env(0.0, None), 0.0);
-        assert!((adsr_env(0.005, None) - 0.5).abs() < 1e-4);
-        assert!((adsr_env(ADSR_A, None) - 1.0).abs() < 1e-4);
-        assert!((adsr_env(ADSR_A + 0.05, None) - 0.9).abs() < 1e-4);
-        assert!((adsr_env(0.5, None) - ADSR_S).abs() < 1e-5);
-        assert!((adsr_env(0.5, Some(0.0)) - ADSR_S).abs() < 1e-5);
-        assert!((adsr_env(0.5, Some(0.1)) - ADSR_S * 0.5).abs() < 1e-4);
-        assert_eq!(adsr_env(0.5, Some(ADSR_R)), 0.0);
-        assert_eq!(adsr_env(-0.1, None), 0.0);
+        let a = Adsr::default();
+        assert_eq!(a.level(0.0, None), 0.0);
+        assert!((a.level(0.005, None) - 0.5).abs() < 1e-4);
+        assert!((a.level(a.attack, None) - 1.0).abs() < 1e-4);
+        assert!((a.level(a.attack + 0.05, None) - 0.9).abs() < 1e-4);
+        assert!((a.level(0.5, None) - a.sustain).abs() < 1e-5);
+        assert!((a.level(0.5, Some(0.0)) - a.sustain).abs() < 1e-5);
+        assert!((a.level(0.5, Some(0.1)) - a.sustain * 0.5).abs() < 1e-4);
+        assert_eq!(a.level(0.5, Some(a.release)), 0.0);
+        assert_eq!(a.level(-0.1, None), 0.0);
+    }
+
+    /// Changing sustain changes the steady-state level.
+    #[test]
+    fn adsr_sustain_changes_level() {
+        let mut e = engine();
+        e.set_waveform(Waveform::Sine);
+        e.set_sustain(0.5);
+        e.note_on(69, 127, 0);
+        let x = render_total(&mut e, 52_920); // 1.2 s
+        let amp = peak_amp(sustained(&x));
+        assert!((amp - 0.5 * OUTPUT_GAIN).abs() < 0.05, "sustain amp {amp}");
+    }
+
+    /// A longer release keeps a note ringing well past the default release.
+    #[test]
+    fn adsr_release_extends_decay() {
+        let mut e = engine();
+        e.set_waveform(Waveform::Sine);
+        e.note_on(69, 127, 0);
+        e.set_release(1.0);
+        e.note_off(69, 22_050); // 0.5 s
+        let x = render_total(&mut e, 66_150); // 1.5 s
+        // 0.5 s into a 1.0 s release, the level is ~half the sustain.
+        let tail = &x[44_100..46_305]; // 1.0..1.05 s
+        assert!(peak_amp(tail) > 0.05, "tail too quiet: {}", peak_amp(tail));
+    }
+
+    /// A long attack ramps the level up instead of popping to full.
+    #[test]
+    fn adsr_attack_ramps() {
+        let mut e = engine();
+        e.set_waveform(Waveform::Sine);
+        e.set_attack(1.0);
+        e.note_on(69, 127, 0);
+        let x = render_total(&mut e, 52_920); // 1.2 s
+        let early = peak_amp(&x[4_410..8_820]); // 0.1..0.2 s (mid-attack)
+        let late = peak_amp(&x[48_510..52_920]); // 1.1..1.2 s (attack done)
+        assert!(early < 0.4 * late, "early {early} not well below late {late}");
     }
 
     #[test]
@@ -869,9 +996,10 @@ mod tests {
         e.set_waveform(Waveform::Sine);
         e.note_on(69, 127, 0);
         let x = render_total(&mut e, 52_920); // 1.2 s
-        // Steady-state level is the sustain value (0.8) times vel (1.0).
+        // Steady-state level is the sustain value (0.8) times vel (1.0),
+        // trimmed by the default output gain.
         let amp = peak_amp(sustained(&x));
-        assert!((amp - ADSR_S).abs() < 0.05, "sine amp {amp}");
+        assert!((amp - ADSR_S * OUTPUT_GAIN).abs() < 0.05, "sine amp {amp}");
     }
 
     #[test]
@@ -881,9 +1009,9 @@ mod tests {
         let x = render_total(&mut e, 52_920);
         // Band-limited square: Gibbs overshoot (~1.09x ideal) plus OLA
         // accumulation over 49 fractional-bin harmonics -> ~1.18x ideal,
-        // times sustain ~= 0.94.
+        // times sustain ~= 0.94, trimmed by the output gain.
         let amp = peak_amp(sustained(&x));
-        assert!((amp - 0.94).abs() < 0.06, "square amp {amp}");
+        assert!((amp - 0.94 * OUTPUT_GAIN).abs() < 0.06, "square amp {amp}");
     }
 
     #[test]
@@ -892,9 +1020,10 @@ mod tests {
         e.set_waveform(Waveform::Triangle);
         e.note_on(69, 127, 0);
         let x = render_total(&mut e, 52_920);
-        // Triangle series sums to a peak of 1.0, times sustain.
+        // Triangle series sums to a peak of 1.0, times sustain, trimmed by
+        // the output gain.
         let amp = peak_amp(sustained(&x));
-        assert!((amp - ADSR_S).abs() < 0.06, "triangle amp {amp}");
+        assert!((amp - ADSR_S * OUTPUT_GAIN).abs() < 0.06, "triangle amp {amp}");
     }
 
     #[test]
@@ -907,6 +1036,57 @@ mod tests {
         let half = render_total(&mut e, 52_920);
         let ratio = peak_amp(sustained(&half)) / peak_amp(sustained(&full));
         assert!((ratio - 63.0 / 127.0).abs() < 0.02, "velocity ratio {ratio}");
+    }
+
+    #[test]
+    fn soft_clip_identity_below_knee() {
+        // 0.000 ..= 0.950 (the knee): must be the exact identity.
+        for i in 0..=950 {
+            let x = i as f32 / 1000.0;
+            assert_eq!(soft_clip(x), x, "x={x}");
+            assert_eq!(soft_clip(-x), -x, "x={x}");
+        }
+    }
+
+    #[test]
+    fn soft_clip_bounded_monotonic() {
+        let mut prev = f32::NEG_INFINITY;
+        for i in 0..=2000 {
+            let x = -10.0 + (i as f32) * (20.0 / 2000.0); // -10..=10
+            let y = soft_clip(x);
+            assert!(y > -1.0 && y < 1.0, "unbounded y={y} for x={x}");
+            assert!(y + 1e-6 >= prev, "not monotonic at x={x}: {y} < {prev}");
+            prev = y;
+        }
+        // Extreme inputs still stay strictly inside the rails.
+        assert!(soft_clip(1e6).abs() < 1.0);
+        assert!(soft_clip(-1e6).abs() < 1.0);
+    }
+
+    /// The default output trim is -3 dB.
+    #[test]
+    fn output_gain_is_minus_3_db() {
+        let db = 20.0 * OUTPUT_GAIN.log10();
+        assert!((db + 3.0).abs() < 1e-4, "trim is {db} dB, expected -3");
+    }
+
+    /// Two full-velocity notes sum well above 1.0 raw; the output must be
+    /// smoothly limited just under the (trimmed) rail, never pinned at it.
+    #[test]
+    fn two_notes_do_not_hard_clip() {
+        let mut e = engine();
+        e.set_waveform(Waveform::Square);
+        e.note_on(69, 127, 0); // 440 Hz
+        e.note_on(81, 127, 0); // 880 Hz (exact octave: peaks align every period)
+        let x = render_total(&mut e, 52_920);
+        let s = sustained(&x);
+        let max_abs = s.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        // soft_clip < 1.0 always, so the trimmed output is < OUTPUT_GAIN.
+        assert!(max_abs < OUTPUT_GAIN, "hard-clipped at {max_abs}");
+        assert!(
+            max_abs > 0.95 * OUTPUT_GAIN,
+            "clipper not engaging: {max_abs}"
+        );
     }
 
     #[test]
